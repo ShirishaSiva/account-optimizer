@@ -1,5 +1,6 @@
 import streamlit as st
-from src.advisor.rules import recommendations
+from src.advisor.rules import recommendations, aws_recommendations
+from src.providers.aws import get_session, account_identity, scan_region
 
 st.set_page_config(page_title="Cloud Cost Advisor", page_icon="◈", layout="wide")
 
@@ -31,32 +32,45 @@ h1,h2,h3 { font-family:'Manrope',sans-serif !important; letter-spacing:-.03em; c
 </style>
 """, unsafe_allow_html=True)
 
-items = recommendations()
-total = sum(x.monthly_savings for x in items)
-annual = total * 12
-
 with st.sidebar:
     st.markdown("### ◈ Cloud Advisor")
     st.caption("COST INTELLIGENCE")
     st.divider()
     st.markdown("**Workspace**")
-    st.selectbox("Cloud provider", ["AWS · Demo", "Google Cloud · Planned", "Azure · Planned"], label_visibility="collapsed")
-    st.markdown("**Analysis window**")
-    st.selectbox("Metrics period", ["Last 30 days", "Last 14 days", "Last 7 days"], label_visibility="collapsed")
+    provider = st.selectbox("Cloud provider", ["Demo data", "AWS · Read-only"], label_visibility="collapsed")
+    profile = st.text_input("AWS profile name (optional)", placeholder="default", help="Uses the AWS SDK credential chain. Leave blank to use environment, role, or default profile credentials.") if provider.startswith("AWS") else ""
+    region = st.text_input("AWS region", value="us-east-1", help="Run an analysis once per region. This first version scans one region at a time.") if provider.startswith("AWS") else ""
+    days = st.selectbox("Metrics period", [7, 14, 30], index=1, format_func=lambda n: f"Last {n} days")
     st.divider()
     st.markdown("**Connection status**")
-    st.success("Demo environment")
-    st.caption("Sample inventory only. No cloud account is connected.")
-    st.button("↻  Refresh analysis", use_container_width=True, disabled=True, help="Live analysis will be available after a read-only account connection is configured.")
-    st.markdown("<br><span class='muted'>Read-only advisor · v0.1</span>", unsafe_allow_html=True)
+    st.success("AWS scan ready" if provider.startswith("AWS") else "Demo environment")
+    st.caption("Read-only API calls. No access keys are entered or stored in this app.")
+    if st.button("↻  Analyze AWS region", use_container_width=True, disabled=not provider.startswith("AWS")):
+        try:
+            session = get_session(profile, region)
+            identity = account_identity(session)
+            live_instances, live_volumes = scan_region(session, region, days)
+            st.session_state.aws_findings = aws_recommendations(live_instances, live_volumes)
+            st.session_state.aws_summary = {"account": identity.get("Account"), "region": region, "instances": len(live_instances), "volumes": len(live_volumes), "days": days}
+            st.session_state.dismissed = []
+        except Exception as exc:
+            st.error(f"AWS read failed: {exc}")
+    st.markdown("<br><span class='muted'>Read-only advisor · v0.2</span>", unsafe_allow_html=True)
+
+live = provider.startswith("AWS") and "aws_findings" in st.session_state
+items = st.session_state.aws_findings if live else recommendations()
+summary = st.session_state.get("aws_summary", {}) if live else {}
 
 st.markdown("""
 <div class="hero">
- <div class="eyebrow">CLOUD SPEND OVERVIEW · SAMPLE DATA</div>
+ <div class="eyebrow">CLOUD SPEND OVERVIEW · {'LIVE AWS INVENTORY' if live else 'SAMPLE DATA'}</div>
  <h1>Find savings with confidence.</h1>
  <p>Practical recommendations backed by usage signals, with a human review before every change.</p>
 </div>
 """, unsafe_allow_html=True)
+
+if live:
+    st.info(f"Read-only scan · Account {summary.get('account')} · {summary.get('region')} · {summary.get('instances')} running instances · {summary.get('volumes')} unattached volumes · {summary.get('days')}-day metric window")
 
 if "dismissed" not in st.session_state:
     st.session_state.dismissed = []
@@ -65,8 +79,8 @@ visible_total = sum(x.monthly_savings for x in visible)
 high_count = sum(x.confidence == "High" for x in visible)
 
 cols = st.columns(4)
-cols[0].metric("Estimated monthly savings", f"${visible_total:,.2f}", "Illustrative")
-cols[1].metric("Annualized opportunity", f"${visible_total*12:,.0f}", "At current run rate")
+cols[0].metric("Estimated monthly savings", f"${visible_total:,.2f}" if not live else "Needs pricing", "Illustrative" if not live else "No price assumptions")
+cols[1].metric("Annualized opportunity", f"${visible_total*12:,.0f}" if not live else "Not estimated", "At current run rate" if not live else "Validate region and usage")
 cols[2].metric("Recommendations", len(visible), "Across 2 categories")
 cols[3].metric("High confidence", high_count, "Evidence strength")
 
@@ -83,13 +97,13 @@ with left:
     for i, rec in enumerate(filtered):
         st.markdown(f"""
         <div class="rec-card"><div class="rec-top"><div><div class="rec-title">{rec.title}</div>
-        <div class="rec-resource">{rec.resource}</div></div><div class="savings">${rec.monthly_savings:,.2f}<span class="muted"> / mo</span></div></div>
+        <div class="rec-resource">{rec.resource}</div></div><div class="savings">{'Review' if live else f'${rec.monthly_savings:,.2f} / mo'}</div></div>
         <span class="pill">AWS · {'Storage' if 'EBS' in rec.title else 'Compute'}</span><span class="pill pill-green">{rec.confidence} confidence</span>
         <p class="muted" style="margin:14px 0 0">{rec.evidence}</p></div>""", unsafe_allow_html=True)
         with st.expander("Review recommendation"):
             st.markdown("**Suggested next step**")
             st.write(rec.action)
-            st.caption("Savings estimate is indicative and based on sample data. Validate workload, ownership, and retention requirements.")
+            st.caption("Live AWS findings do not include savings estimates. Validate workload, ownership, pricing, and retention requirements.")
             if st.button("Dismiss from this view", key=f"dismiss-{i}-{rec.resource}"):
                 st.session_state.dismissed.append(rec.resource)
                 st.rerun()
@@ -117,11 +131,11 @@ with right:
     st.markdown("### Analysis notes")
     with st.container(border=True):
         st.markdown("**Evidence window**")
-        st.caption("30-day sample period")
+        st.caption(f"{summary.get('days', 30)}-day window" if live else "30-day sample period")
         st.markdown("**Guardrails**")
-        st.caption("Recommendations only. No account access or resource changes.")
+        st.caption("AWS inventory and metrics are read-only. This app cannot modify resources.")
         st.markdown("**Data quality**")
         st.progress(0.82, text="Sample coverage · 82%")
 
 st.divider()
-st.caption("Demo values are illustrative. No cloud account is connected, and this advisor does not modify cloud resources.")
+st.caption("Live mode reads AWS inventory and CloudWatch CPU metrics only. Demo values are illustrative. No resource changes are made.")
